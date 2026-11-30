@@ -154,6 +154,8 @@ def drive(world, client, start, route, obstacle_wps, right, args):
     camera_pos = None
     previous_steer = 0.0
     stall_frames = 0
+    off_corridor_frames = 0
+    max_corridor_offset = 0.0
     try:
         settings = world.get_settings()
         settings.synchronous_mode = True
@@ -207,13 +209,45 @@ def drive(world, client, start, route, obstacle_wps, right, args):
             speed = 3.6 * ego.get_velocity().length()
             gap = min(pos.distance(x.get_location()) for x in parked)
             min_gap = min(gap, min_gap)
-            current_wp = world.get_map().get_waypoint(
-                pos, project_to_road=False,
-                lane_type=carla.LaneType.Driving)
-            if current_wp is None:
-                status = "left_driving_lane"
-                ego.apply_control(carla.VehicleControl(brake=1))
+            # project_to_road=False returns None on the lane marking or
+            # road shoulder, even during a normal lane transition.
+            # Check proximity to BOTH validated lane centerlines instead.
+            # Don't declare an instantaneous off-road event a failure.
+            near_index = min(
+                right.keys(),
+                key=lambda d: right[d].transform.location.distance(pos)
+            )
+            wp_right = right[near_index]
+            wp_left = wp_right.get_left_lane()
+            offset_right = pos.distance(wp_right.transform.location)
+            offset_left = (
+                pos.distance(wp_left.transform.location)
+                if wp_left is not None else float("inf")
+            )
+            corridor_offset = min(offset_right, offset_left)
+            max_corridor_offset = max(max_corridor_offset, corridor_offset)
+            # A large persistent deviation from both lane centers is a
+            # genuine failure, unlike one frame between lane polygons.
+            if corridor_offset > args.corridor_limit:
+                off_corridor_frames += 1
+            else:
+                off_corridor_frames = 0
+            if off_corridor_frames >= args.offroad_grace:
+                status = "outside_two_lane_corridor"
+                print(
+                    "STOP outside corridor | tick={} offset={:.2f}m "
+                    "progress={:.1f}m".format(
+                        tick, corridor_offset, progress
+                    ), flush=True
+                )
+                ego.apply_control(carla.VehicleControl(
+                    throttle=0, steer=0, brake=1
+                ))
                 break
+            current_wp = world.get_map().get_waypoint(
+                pos, project_to_road=True,
+                lane_type=carla.LaneType.Driving)
+
 
             for k, d in enumerate(OBSTACLES):
                 if progress > d + 9 and not passed[k]:
@@ -221,7 +255,9 @@ def drive(world, client, start, route, obstacle_wps, right, args):
                     print("PASSED obstacle {} at {:.1f}m".format(
                         k + 1, progress), flush=True)
             if (all(passed) and progress > 142
-                    and current_wp.lane_id == right[0].lane_id):
+                    and current_wp is not None
+                    and current_wp.lane_id == right[0].lane_id
+                    and offset_right < 1.5):
                 returned = True
 
             control = agent.run_step()
@@ -230,6 +266,8 @@ def drive(world, client, start, route, obstacle_wps, right, args):
             control.steer = max(previous_steer - args.steer_rate,
                                 min(previous_steer + args.steer_rate,
                                     control.steer))
+            control.steer = max(-args.max_steer,
+                                min(args.max_steer, control.steer))
             previous_steer = control.steer
             ego.apply_control(control)
 
@@ -257,9 +295,9 @@ def drive(world, client, start, route, obstacle_wps, right, args):
 
             if tick % args.log_every == 0:
                 print("tick={} progress={:.1f}m speed={:.1f}km/h "
-                      "gap={:.2f}m steer={:+.2f} passed={} returned={}".format(
+                      "gap={:.2f}m corridor={:.2f}m steer={:+.2f} passed={} returned={}".format(
                           tick, progress, speed, gap,
-                          control.steer, passed, returned), flush=True)
+                          corridor_offset, control.steer, passed, returned), flush=True)
             if agent.done():
                 status = ("completed_all_three_and_returned"
                           if all(passed) and returned
@@ -267,8 +305,10 @@ def drive(world, client, start, route, obstacle_wps, right, args):
                 break
 
         print("FINISHED status={} passed={} returned={} "
-              "collisions={} min_center_gap={:.2f}m".format(
-                  status, passed, returned, len(collisions), min_gap),
+              "collisions={} min_center_gap={:.2f}m "
+              "max_corridor_offset={:.2f}m".format(
+                  status, passed, returned, len(collisions), min_gap,
+                  max_corridor_offset),
               flush=True)
     finally:
         if ego is not None and ego.is_alive:
@@ -293,11 +333,16 @@ def main():
     parser.add_argument("--traffic", type=int, default=0)
     parser.add_argument("--camera", choices=("smooth", "overview"),
                         default="smooth")
-    parser.add_argument("--steer-rate", type=float, default=0.08)
+    parser.add_argument("--steer-rate", type=float, default=0.06)
+    parser.add_argument("--max-steer", type=float, default=0.55)
+    parser.add_argument("--corridor-limit", type=float, default=4.5)
+    parser.add_argument("--offroad-grace", type=int, default=10)
     parser.add_argument("--log-every", type=int, default=40)
     args = parser.parse_args()
     if (args.speed <= 0 or args.ticks <= 0 or args.log_every <= 0
-            or args.traffic < 0 or not 0 < args.steer_rate <= 1):
+            or args.traffic < 0 or not 0 < args.steer_rate <= 1
+            or not 0 < args.max_steer <= 1
+            or args.corridor_limit < 2.0 or args.offroad_grace < 1):
         parser.error("Invalid speed/ticks/traffic/steer-rate/log-every")
     client = carla.Client("localhost", 2000)
     client.set_timeout(120)
