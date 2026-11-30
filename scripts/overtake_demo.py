@@ -40,11 +40,11 @@ def valid_same_direction(wp, origin):
 
 
 def build_plan(carla_map, start, allow_marking_cross=False):
-    """Build an out-and-back pass beside the stopped car.
+    """Build a 2m-spaced route using adjacent, parallel lane centers.
 
-    The alternate lane MUST be a same-direction driving lane. In showcase
-    mode, lane-marking permissions can be relaxed in this controlled,
-    traffic-free simulation, but opposite lanes and sidewalks cannot.
+    The old two-call _generate_lane_change_path strategy often failed when
+    asking for the return from the END of a long outbound maneuver. This
+    version tests the entire corridor before accepting a starting location.
     """
     origin = carla_map.get_waypoint(
         start.location, project_to_road=True,
@@ -54,88 +54,81 @@ def build_plan(carla_map, start, allow_marking_cross=False):
         return None, "not_driving_lane"
     if yaw_difference(
         start.rotation.yaw, origin.transform.rotation.yaw
-    ) > 8:
+    ) > 8.0:
         return None, "spawn_heading_mismatch"
 
-    saw_out = False
-    saw_return = False
+    # Map lane center samples from 0 through 90 meters, without junctions.
+    original = {0: origin}
+    current = origin
+    for meters in range(2, 92, 2):
+        choices = current.next(2.0)
+        if len(choices) != 1:
+            return None, "lane_branches_or_ends"
+        current = choices[0]
+        if (current.is_junction or current.road_id != origin.road_id
+                or current.lane_id != origin.lane_id
+                or yaw_difference(current.transform.rotation.yaw,
+                                  origin.transform.rotation.yaw) > 12):
+            return None, "road_changes_before_return"
+        original[meters] = current
+
+    reasons = []
     for direction in ("left", "right"):
-        first = BasicAgent._generate_lane_change_path(
-            origin, direction=direction, distance_same_lane=8,
-            lane_change_distance=14, distance_other_lane=34,
-            check=not allow_marking_cross, step_distance=2,
-        )
-        if not first:
-            continue
-        saw_out = True
-        other_lane = first[-1][0]
-        if not valid_same_direction(other_lane, origin):
-            continue
-
-        return_direction = "right" if direction == "left" else "left"
-        second = BasicAgent._generate_lane_change_path(
-            other_lane, direction=return_direction,
-            distance_same_lane=4, lane_change_distance=14,
-            distance_other_lane=40, check=not allow_marking_cross,
-            step_distance=2,
-        )
-        if not second:
-            continue
-        saw_return = True
-
-        route = first + second[1:]
-        if not all(valid_same_direction(wp, origin) for wp, _ in route):
-            continue
-        if second[-1][0].lane_id != origin.lane_id:
-            continue
-
-        out_change = next(
-            (wp for wp, opt in first
-             if opt in (RoadOption.CHANGELANELEFT, RoadOption.CHANGELANERIGHT)),
-            None,
-        )
-        return_change = next(
-            (wp for wp, opt in second
-             if opt in (RoadOption.CHANGELANELEFT, RoadOption.CHANGELANERIGHT)),
-            None,
-        )
-        if out_change is None or return_change is None:
-            continue
-
-        forward = origin.transform.get_forward_vector()
-        def along(wp):
-            d = wp.transform.location - start.location
-            return d.x * forward.x + d.y * forward.y
-        if along(first[-1][0]) < OBSTACLE_METERS + 12:
-            continue
-        if along(return_change) < OBSTACLE_METERS + 15:
-            continue
-
-        # All route waypoints must remain outside intersections and within
-        # a moderately straight stretch of road.
-        if any(yaw_difference(
-            wp.transform.rotation.yaw, origin.transform.rotation.yaw
-        ) > 15 for wp, _ in route):
-            continue
-
-        # Independently find the stopped car's position in the ORIGINAL lane.
-        obstacle_wp = origin
-        for _ in range(OBSTACLE_METERS // 2):
-            candidates = obstacle_wp.next(2.0)
-            if len(candidates) != 1:
+        adjacent = {}
+        valid = True
+        for meters in range(12, 58, 2):
+            wp = original[meters]
+            side = (wp.get_left_lane() if direction == "left"
+                    else wp.get_right_lane())
+            if (not valid_same_direction(side, origin)
+                    or side.road_id != wp.road_id
+                    or side.lane_id == wp.lane_id
+                    or side.transform.location.distance(
+                        wp.transform.location
+                    ) > 5.5
+                    or side.transform.location.distance(
+                        wp.transform.location
+                    ) < 2.5):
+                valid = False
                 break
-            obstacle_wp = candidates[0]
-        else:
-            if (not obstacle_wp.is_junction
-                    and valid_same_direction(obstacle_wp, origin)
-                    and origin.lane_id == obstacle_wp.lane_id):
-                return (route, obstacle_wp, direction), "ok"
+            adjacent[meters] = side
+        if not valid:
+            reasons.append("no_continuous_parallel_lane")
+            continue
 
-    if not saw_out:
-        return None, "no_outbound_lane_change"
-    if not saw_return:
-        return None, "no_return_lane_change"
-    return None, "route_geometry_or_direction_rejected"
+        # Strict mode respects map markings at both crossings.
+        if not allow_marking_cross:
+            mark_out = str(original[12].lane_change)
+            mark_return = str(adjacent[56].lane_change)
+            correct_out = ("Left" if direction == "left" else "Right")
+            correct_return = ("Right" if direction == "left" else "Left")
+            if (mark_out not in (correct_out, "Both")
+                    or mark_return not in (correct_return, "Both")):
+                reasons.append("lane_change_marking_disallowed")
+                continue
+
+        road_option = (RoadOption.CHANGELANELEFT
+                       if direction == "left"
+                       else RoadOption.CHANGELANERIGHT)
+        return_option = (RoadOption.CHANGELANERIGHT
+                         if direction == "left"
+                         else RoadOption.CHANGELANELEFT)
+        plan = []
+        for meters in range(2, 92, 2):
+            if meters < 12 or meters >= 58:
+                wp = original[meters]
+                option = (return_option if meters == 58
+                          else RoadOption.LANEFOLLOW)
+            else:
+                wp = adjacent[meters]
+                option = (road_option if meters == 12
+                          else RoadOption.LANEFOLLOW)
+            plan.append((wp, option))
+
+        return (plan, original[OBSTACLE_METERS], direction), "ok"
+
+    return None, (reasons[0] if reasons
+                  else "no_continuous_parallel_lane")
 
 
 def scene_clear(world, route, obstacle_wp):
@@ -368,7 +361,10 @@ def main():
     client.set_timeout(30)
     world = client.get_world()
     carla_map = world.get_map()
-    print("Searching for a straight, legal two-lane overtaking route...", flush=True)
+    print(
+        "Searching for a straight, same-direction two-lane corridor...",
+        flush=True,
+    )
     index, start, route, obstacle_wp, side = select_scenario(
         world, carla_map, args.spawn, args.allow_marking_cross
     )
