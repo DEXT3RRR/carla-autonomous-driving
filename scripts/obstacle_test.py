@@ -15,6 +15,7 @@ import time
 
 import carla
 from agents.navigation.basic_agent import BasicAgent
+from agents.navigation.local_planner import RoadOption
 
 
 def forward_lane_points(carla_map, start_transform, meters, step=2.0):
@@ -28,6 +29,14 @@ def forward_lane_points(carla_map, start_transform, meters, step=2.0):
         raise RuntimeError("No driving-lane waypoint at requested spawn.")
     points = {0: waypoint}
     distance = 0.0
+    initial_yaw = waypoint.transform.rotation.yaw
+    spawn_yaw = start_transform.rotation.yaw
+    yaw_error = abs((spawn_yaw - initial_yaw + 180.0) % 360.0 - 180.0)
+    if yaw_error > 8.0:
+        raise RuntimeError(
+            "Spawn heading differs from selected driving lane by {:.1f} degrees. "
+            "Select another spawn.".format(yaw_error)
+        )
     while distance < meters:
         options = waypoint.next(step)
         if len(options) != 1:
@@ -36,6 +45,13 @@ def forward_lane_points(carla_map, start_transform, meters, step=2.0):
                 "try spawn 10 or a shorter distance."
             )
         waypoint = options[0]
+        yaw_error = abs((waypoint.transform.rotation.yaw - initial_yaw
+                         + 180.0) % 360.0 - 180.0)
+        if yaw_error > 5.0:
+            raise RuntimeError(
+                "Route curves {:.1f} degrees before obstacle test ends. "
+                "Use a confirmed straight-road spawn.".format(yaw_error)
+            )
         if waypoint.is_junction:
             raise RuntimeError(
                 "Selected lane enters a junction. Choose another spawn/distance."
@@ -78,7 +94,7 @@ def distance_m(a, b):
     )
 
 
-def run_basic(world, carla_map, spawn_transform, destination, obstacle, args):
+def run_basic(world, carla_map, spawn_transform, route_points, obstacle, args):
     original = world.get_settings()
     ego = None
     collision_sensor = None
@@ -110,7 +126,19 @@ def run_basic(world, carla_map, spawn_transform, destination, obstacle, args):
         )
 
         agent = BasicAgent(ego, target_speed=args.speed)
-        agent.set_destination(destination.transform.location)
+        # Follow exactly the lane we used to place the obstacle.
+        # set_destination can choose a different route through the map.
+        ordered = [route_points[m] for m in sorted(route_points)]
+        plan = [(wp, RoadOption.LANEFOLLOW) for wp in ordered[1:]]
+        agent.set_global_plan(
+            plan, stop_waypoint_creation=True, clean_queue=True
+        )
+        print(
+            "Forced straight-lane plan: {} waypoints; road={} lane={}.".format(
+                len(plan), ordered[0].road_id, ordered[0].lane_id
+            ),
+            flush=True,
+        )
         spectator = world.get_spectator()
 
         print(
@@ -133,6 +161,19 @@ def run_basic(world, carla_map, spawn_transform, destination, obstacle, args):
                 break
 
             control = agent.run_step()
+            # Stop safely on any unexpected sharp turn.
+            if abs(control.steer) > 0.35:
+                status = "unsafe_steering_route_mismatch"
+                print(
+                    "STOP: unexpected steering {:+.3f} at tick {:04d}.".format(
+                        control.steer, tick
+                    ),
+                    flush=True,
+                )
+                ego.apply_control(carla.VehicleControl(
+                    throttle=0.0, steer=0.0, brake=1.0
+                ))
+                break
             ego.apply_control(control)
 
             speed = 3.6 * ego.get_velocity().length()
@@ -244,7 +285,7 @@ def main():
         else:
             run_basic(
                 world, carla_map, spawns[args.spawn],
-                points[distance_to_destination], obstacle, args
+                points, obstacle, args
             )
     finally:
         if obstacle is not None:
