@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+data/
+models/*.h5
+models/*.keras
+models/*.pth
+models/*.pt
