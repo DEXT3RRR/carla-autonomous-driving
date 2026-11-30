@@ -20,9 +20,9 @@ from agents.navigation.local_planner import RoadOption
 from obstacle_test import spawn_stopped_vehicle
 
 
-OBSTACLE_METERS = 38
-ROUTE_METERS = 120
-STOP_DISTANCE = 14.0
+OBSTACLE_METERS = 24
+ROUTE_METERS = 62
+STOP_DISTANCE = 10.0
 
 
 def yaw_difference(a, b):
@@ -57,10 +57,10 @@ def build_plan(carla_map, start, allow_marking_cross=False):
     ) > 8.0:
         return None, "spawn_heading_mismatch"
 
-    # Map lane center samples from 0 through 90 meters, without junctions.
+    # Validate a compact 60-meter corridor instead of 90m in Town10HD.
     original = {0: origin}
     current = origin
-    for meters in range(2, 92, 2):
+    for meters in range(2, 62, 2):
         choices = current.next(2.0)
         if len(choices) != 1:
             return None, "lane_branches_or_ends"
@@ -76,7 +76,7 @@ def build_plan(carla_map, start, allow_marking_cross=False):
     for direction in ("left", "right"):
         adjacent = {}
         valid = True
-        for meters in range(12, 58, 2):
+        for meters in range(8, 42, 2):
             wp = original[meters]
             side = (wp.get_left_lane() if direction == "left"
                     else wp.get_right_lane())
@@ -98,8 +98,8 @@ def build_plan(carla_map, start, allow_marking_cross=False):
 
         # Strict mode respects map markings at both crossings.
         if not allow_marking_cross:
-            mark_out = str(original[12].lane_change)
-            mark_return = str(adjacent[56].lane_change)
+            mark_out = str(original[8].lane_change)
+            mark_return = str(adjacent[40].lane_change)
             correct_out = ("Left" if direction == "left" else "Right")
             correct_return = ("Right" if direction == "left" else "Left")
             if (mark_out not in (correct_out, "Both")
@@ -114,14 +114,14 @@ def build_plan(carla_map, start, allow_marking_cross=False):
                          if direction == "left"
                          else RoadOption.CHANGELANELEFT)
         plan = []
-        for meters in range(2, 92, 2):
-            if meters < 12 or meters >= 58:
+        for meters in range(2, 62, 2):
+            if meters < 8 or meters >= 42:
                 wp = original[meters]
-                option = (return_option if meters == 58
+                option = (return_option if meters == 42
                           else RoadOption.LANEFOLLOW)
             else:
                 wp = adjacent[meters]
-                option = (road_option if meters == 12
+                option = (road_option if meters == 8
                           else RoadOption.LANEFOLLOW)
             plan.append((wp, option))
 
@@ -181,10 +181,10 @@ def select_scenario(world, carla_map, desired_spawn, allow_marking_cross):
     print("SCENARIO DIAGNOSTICS:", rejected, flush=True)
     raise RuntimeError(
         "No supported clear, same-direction passing route in this town. "
-        "The rejection counts above identify the reason. Try "
-        "--allow-marking-cross for a controlled illustrative maneuver "
-        "(only if crossing lane markings is acceptable for the demo); "
-        "this still rejects sidewalks and opposing lanes."
+        "The rejection counts above identify the reason. If Town10HD lacks "
+        "a suitable corridor, try --town Town04 --allow-marking-cross "
+        "(loading a town resets the current simulated world). "
+        "Sidewalk and opposing-traffic overtaking remain disallowed."
     )
 
 
@@ -346,6 +346,8 @@ def run(world, start, route, obstacle_wp, direction, spawn_index, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--town", choices=("Town10HD_Opt", "Town04"), default=None,
+                        help="Optionally load a different map (resets world actors)")
     parser.add_argument("--spawn", type=int, default=None,
                         help="Force a spawn; default auto-selects suitable road")
     parser.add_argument("--allow-marking-cross", action="store_true",
@@ -358,8 +360,11 @@ def main():
         parser.error("--speed, --ticks and --log-every must be positive")
 
     client = carla.Client("localhost", 2000)
-    client.set_timeout(30)
+    client.set_timeout(120)
     world = client.get_world()
+    if args.town and world.get_map().name.split("/")[-1] != args.town:
+        print("Loading {} (this resets the current simulation world)...".format(args.town), flush=True)
+        world = client.load_world(args.town)
     carla_map = world.get_map()
     print(
         "Searching for a straight, same-direction two-lane corridor...",
