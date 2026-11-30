@@ -17,7 +17,7 @@ import carla
 from agents.navigation.basic_agent import BasicAgent
 from agents.navigation.local_planner import RoadOption
 
-from obstacle_test import forward_lane_points, spawn_stopped_vehicle
+from obstacle_test import spawn_stopped_vehicle
 
 
 OBSTACLE_METERS = 38
@@ -39,41 +39,56 @@ def valid_same_direction(wp, origin):
     ) < 8.0
 
 
-def build_plan(carla_map, start):
-    """Find a legal, same-direction adjacent lane for an out-and-back pass.
+def build_plan(carla_map, start, allow_marking_cross=False):
+    """Build an out-and-back pass beside the stopped car.
 
-    The first change is before the Audi, and the return occurs well after it.
-    Fail closed when the map does not support the maneuver.
+    The alternate lane MUST be a same-direction driving lane. In showcase
+    mode, lane-marking permissions can be relaxed in this controlled,
+    traffic-free simulation, but opposite lanes and sidewalks cannot.
     """
-    points = forward_lane_points(carla_map, start, ROUTE_METERS)
-    origin = points[0]
+    origin = carla_map.get_waypoint(
+        start.location, project_to_road=True,
+        lane_type=carla.LaneType.Driving,
+    )
+    if origin is None or origin.is_junction:
+        return None, "not_driving_lane"
+    if yaw_difference(
+        start.rotation.yaw, origin.transform.rotation.yaw
+    ) > 8:
+        return None, "spawn_heading_mismatch"
+
+    saw_out = False
+    saw_return = False
     for direction in ("left", "right"):
         first = BasicAgent._generate_lane_change_path(
             origin, direction=direction, distance_same_lane=8,
             lane_change_distance=14, distance_other_lane=34,
-            check=True, step_distance=2,
+            check=not allow_marking_cross, step_distance=2,
         )
         if not first:
             continue
+        saw_out = True
+        other_lane = first[-1][0]
+        if not valid_same_direction(other_lane, origin):
+            continue
+
         return_direction = "right" if direction == "left" else "left"
         second = BasicAgent._generate_lane_change_path(
-            first[-1][0], direction=return_direction,
+            other_lane, direction=return_direction,
             distance_same_lane=4, lane_change_distance=14,
-            distance_other_lane=40, check=True, step_distance=2,
+            distance_other_lane=40, check=not allow_marking_cross,
+            step_distance=2,
         )
         if not second:
             continue
+        saw_return = True
 
-        # Two verified, legal lane changes should end back on the origin lane.
         route = first + second[1:]
         if not all(valid_same_direction(wp, origin) for wp, _ in route):
-            continue
-        if first[-1][0].lane_id == origin.lane_id:
             continue
         if second[-1][0].lane_id != origin.lane_id:
             continue
 
-        # Validate that the actual lane-change locations permit the changes.
         out_change = next(
             (wp for wp, opt in first
              if opt in (RoadOption.CHANGELANELEFT, RoadOption.CHANGELANERIGHT)),
@@ -87,20 +102,40 @@ def build_plan(carla_map, start):
         if out_change is None or return_change is None:
             continue
 
-        # Ensure initial route passes the obstacle longitudinally in the
-        # adjacent lane and doesn't re-enter until sufficiently past it.
-        original = origin.transform.location
         forward = origin.transform.get_forward_vector()
         def along(wp):
-            delta = wp.transform.location - original
-            return delta.x * forward.x + delta.y * forward.y
+            d = wp.transform.location - start.location
+            return d.x * forward.x + d.y * forward.y
         if along(first[-1][0]) < OBSTACLE_METERS + 12:
             continue
         if along(return_change) < OBSTACLE_METERS + 15:
             continue
 
-        return route, points[OBSTACLE_METERS], direction
-    return None
+        # All route waypoints must remain outside intersections and within
+        # a moderately straight stretch of road.
+        if any(yaw_difference(
+            wp.transform.rotation.yaw, origin.transform.rotation.yaw
+        ) > 15 for wp, _ in route):
+            continue
+
+        # Independently find the stopped car's position in the ORIGINAL lane.
+        obstacle_wp = origin
+        for _ in range(OBSTACLE_METERS // 2):
+            candidates = obstacle_wp.next(2.0)
+            if len(candidates) != 1:
+                break
+            obstacle_wp = candidates[0]
+        else:
+            if (not obstacle_wp.is_junction
+                    and valid_same_direction(obstacle_wp, origin)
+                    and origin.lane_id == obstacle_wp.lane_id):
+                return (route, obstacle_wp, direction), "ok"
+
+    if not saw_out:
+        return None, "no_outbound_lane_change"
+    if not saw_return:
+        return None, "no_return_lane_change"
+    return None, "route_geometry_or_direction_rejected"
 
 
 def scene_clear(world, route, obstacle_wp):
@@ -116,36 +151,47 @@ def scene_clear(world, route, obstacle_wp):
     return True, None
 
 
-def select_scenario(world, carla_map, desired_spawn):
+def select_scenario(world, carla_map, desired_spawn, allow_marking_cross):
     spawns = carla_map.get_spawn_points()
     if desired_spawn is not None:
         if not 0 <= desired_spawn < len(spawns):
             raise ValueError("Invalid spawn index: {}".format(desired_spawn))
         candidate_indices = [desired_spawn]
     else:
-        # Prefer the existing test location, but only if overtaking is legal.
         candidate_indices = ([10] if len(spawns) > 10 else [])
         candidate_indices += [
             i for i in range(len(spawns)) if i not in candidate_indices
         ]
 
+    rejected = {}
     for i in candidate_indices:
         try:
-            scenario = build_plan(carla_map, spawns[i])
+            scenario, reason = build_plan(
+                carla_map, spawns[i], allow_marking_cross
+            )
             if scenario is None:
+                rejected[reason] = rejected.get(reason, 0) + 1
                 continue
             route, obstacle_wp, side = scenario
             clear, cause = scene_clear(world, route, obstacle_wp)
             if not clear:
-                print("Skipping spawn {}: traffic actor {}".format(i, cause))
+                rejected["traffic_actor"] = rejected.get("traffic_actor", 0) + 1
                 continue
+            print("Selected spawn {} from {} map spawns".format(
+                i, len(spawns)
+            ), flush=True)
             return i, spawns[i], route, obstacle_wp, side
-        except RuntimeError:
-            continue
+        except RuntimeError as exc:
+            reason = "map_runtime_error"
+            rejected[reason] = rejected.get(reason, 0) + 1
+
+    print("SCENARIO DIAGNOSTICS:", rejected, flush=True)
     raise RuntimeError(
-        "No supported straight road with a legal, clear same-direction "
-        "adjacent lane. Try a different CARLA town or clear existing vehicles. "
-        "This demo will not overtake via sidewalk or opposing traffic."
+        "No supported clear, same-direction passing route in this town. "
+        "The rejection counts above identify the reason. Try "
+        "--allow-marking-cross for a controlled illustrative maneuver "
+        "(only if crossing lane markings is acceptable for the demo); "
+        "this still rejects sidewalks and opposing lanes."
     )
 
 
@@ -309,6 +355,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spawn", type=int, default=None,
                         help="Force a spawn; default auto-selects suitable road")
+    parser.add_argument("--allow-marking-cross", action="store_true",
+                        help="Controlled simulation only: disregard lane marking permissions")
     parser.add_argument("--speed", type=float, default=18.0)
     parser.add_argument("--ticks", type=int, default=850)
     parser.add_argument("--log-every", type=int, default=20)
@@ -322,8 +370,10 @@ def main():
     carla_map = world.get_map()
     print("Searching for a straight, legal two-lane overtaking route...", flush=True)
     index, start, route, obstacle_wp, side = select_scenario(
-        world, carla_map, args.spawn
+        world, carla_map, args.spawn, args.allow_marking_cross
     )
+    if args.allow_marking_cross:
+        print('SHOWCASE MODE: lane markings may be crossed; this is not legal lane-change validation.', flush=True)
     run(world, start, route, obstacle_wp, side, index, args)
 
 
